@@ -90,6 +90,17 @@ try {
   Write-Host "  SAN DNS : localhost, dsh-videocall.local"
   Write-Host ("  valid   : " + $Years + " year(s) from today")
   Write-Host ("  password: " + $Password)
+
+  # 2026-11-29 sidecar: write SAN IP list next to the pfx so the plugin can
+  # compare "current IP in SAN?" on startup. DHCP change -> mismatch -> re-sign.
+  $sanFile = "$Out.san.txt"
+  $sanLines = @($ipList) + @("127.0.0.1")
+  $sanLines = $sanLines | Select-Object -Unique
+  # First line: notAfter, so the plugin can detect an expiring cert (sidecar otherwise only has IPs).
+  $notAfter = $cert.NotAfter.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+  $outLines = @("notAfter=$notAfter") + @($sanLines)
+  [System.IO.File]::WriteAllLines($sanFile, [string[]]$outLines, [System.Text.Encoding]::UTF8)
+  Write-Host ("  sidecar : " + $sanFile)
 } finally {
   $rsa.Dispose()
 }

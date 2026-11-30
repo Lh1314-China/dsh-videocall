@@ -1,6 +1,6 @@
 {
   "name": "dsh-videocall",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Browser-to-browser WebRTC video call for DeepSeek Harness: your VTuber avatar on one side, your camera on the other, plus a low-bitrate glance channel back to the model. 给 DSH 一条零驱动、零端口的局域网视频通话通道。",
   "type": "module",
   "main": "./index.js",
@@ -49,8 +49,7 @@
     "node": ">=20.3.0"
   },
   "scripts": {
-    "check": "node --check index.js && node --check server/index.js && node --check server/signaling.js && node --check static/call.js && node --check p0/serve.mjs",
-    "probe": "node p0/serve.mjs"
+    "check": "node --check index.js && node --check server/index.js && node --check server/signaling.js && node --check server/tunnel.js && node --check static/call.js && node --check static/panel.js && node --check client.js"
   },
   "keywords": [
     "dsh",

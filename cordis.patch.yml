@@ -28,7 +28,8 @@
         highWidth: 1280
 
         # ── 安全 ──
-        tokenTtlSec: 3600
+        # 常驻房令牌有效期（秒）：7 天。改小会让手机存的链接提前失效
+        tokenTtlSec: 604800
         # 开：令牌首个使用者定来源 IP，后来者必须同源
         oneShotToken: false
         # 额外允许的 Origin；同源和回环自动放行

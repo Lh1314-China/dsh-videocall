@@ -217,18 +217,27 @@ for (const spec of ['@deepseek-ai/dsh-tools']) {
   } catch { /* 没有就跳过 */ }
 }
 
-/** 注册一个工具：defineTool 优先进，失败退裸 spec；两种都失败也不崩 */
+/**
+ * 注册一个工具：defineTool 优先进，失败退裸 spec；两种都失败也不崩。
+ * 注册动作包进 ctx.effect —— 插件重载/卸载时由宿主回收，不会重复注册。
+ */
 const registerTool = (ctx, spec) => {
-  try {
+  const put = () => {
     if (typeof defineTool === 'function') {
-      ctx.tools.register(defineTool(spec))
-      return true
+      try {
+        return ctx.tools.register(defineTool(spec))
+      } catch (e) {
+        log(`defineTool 注册 ${spec.name} 失败：${e?.message ?? e}`)
+      }
     }
-  } catch (e) {
-    log(`defineTool 注册 ${spec.name} 失败：${e?.message ?? e}`)
+    return ctx.tools.register(spec)
   }
   try {
-    ctx.tools.register(spec)
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(put, `dsh-videocall: ${spec.name}`)
+      return true
+    }
+    put()
     return true
   } catch (e) {
     log(`注册工具 ${spec.name} 失败：${e?.message ?? e}`)
@@ -300,18 +309,38 @@ export async function apply(ctx, config) {
   const currentLanIp = () => lanIpOf()
 
   /** 跑一遍 make-cert.ps1（Windows）。返回 { code, output } */
+  // 2026-11-29 砚：两个坑都修在这里——
+  // ① powershell.exe 用绝对路径，不依赖 PATH（上次 PATH 被沙箱剥夺就卡在这一步）；
+  // ② 加硬性 20s 截止：卡住的 powershell 会让 apply 永远挂着、服务起不来，且日志停在「生成证书…」像没报错。
+  const POWERSHELL = join(
+    process.env.SystemRoot || 'C:\\Windows',
+    'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe',
+  )
   const runCertScript = (ips, out, password) => new Promise((resolve) => {
     try {
       const script = join(pluginDir, 'tools', 'make-cert.ps1')
-      const ps = spawn('powershell.exe', [
+      const ps = spawn(POWERSHELL, [
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script,
         '-Ips', ips.join(','), '-Out', out, '-Password', password,
       ], { windowsHide: true })
       let buf = ''
+      let settled = false
+      const finish = (code) => {
+        if (settled) return
+        settled = true
+        clearTimeout(killer)
+        resolve({ code, output: buf })
+      }
+      const killer = setTimeout(() => {
+        try { ps.kill() } catch { /* 已经退出 */ }
+        buf += '\n[cert] 生成超时（20s），已杀掉 powershell'
+        finish(-1)
+      }, 20000)
+      if (typeof killer.unref === 'function') killer.unref()
       ps.stdout?.on('data', (c) => { buf += String(c) })
       ps.stderr?.on('data', (c) => { buf += String(c) })
-      ps.on('exit', (code) => resolve({ code, output: buf }))
-      ps.on('error', (e) => resolve({ code: -1, output: String(e?.message ?? e) }))
+      ps.on('exit', (code) => finish(code))
+      ps.on('error', (e) => { buf += String(e?.message ?? e); finish(-1) })
     } catch (e) {
       resolve({ code: -1, output: String(e?.message ?? e) })
     }
@@ -320,14 +349,43 @@ export async function apply(ctx, config) {
   let tls = null
   if (cfg.lanMode) {
     const pfxPath = cfg.tlsPfx || join(pluginDir, 'certs', 'dev.pfx')
-    // 首次运行没有证书：自动生成一张（含当前 IP + 档案里所有 IP），否则只能降级 HTTP
-    if (!existsSync(pfxPath)) {
+    const sanPath = `${pfxPath}.san.txt`
+    const currentIp = currentLanIp()
+    // 2026-11-29：换网（DHCP 换 IP）后旧证书 SAN 不含新 IP → 手机报证书错，不会报「服务挂了」。
+    // 读 sidecar 比对当前 IP：不在就重签；没有 sidecar 的旧证书也重签一次补上。
+    let needCert = !existsSync(pfxPath)
+    if (!needCert) {
+      try {
+        const san = readFileSync(sanPath, 'utf8')
+        const listed = san.split(/\s+/).filter(Boolean)
+        // 2026-11-29 砚：sidecar 可能带一行 notAfter=...（新证书才有），旧 sidecar 没这行就不查过期
+        const notAfterLine = listed.find((x) => x.startsWith('notAfter='))
+        const sanIps = listed.filter((x) => !x.startsWith('notAfter='))
+        const reasons = []
+        if (!sanIps.includes(currentIp)) reasons.push(`不含当前 IP ${currentIp}（sidecar: ${sanIps.join(', ')}）`)
+        if (notAfterLine) {
+          const t = Date.parse(notAfterLine.slice('notAfter='.length))
+          // 到期前 7 天就提前重签，别等手机报错
+          if (Number.isFinite(t) && t - Date.now() < 7 * 24 * 3600 * 1000) {
+            reasons.push(`证书即将/已经过期（${notAfterLine.slice('notAfter='.length)}）`)
+          }
+        }
+        if (reasons.length) {
+          needCert = true
+          log(`重签证书：${reasons.join('；')}`)
+        }
+      } catch {
+        needCert = true
+        log('证书没有 sidecar 记录 SAN，重签一次补上')
+      }
+    }
+    if (needCert) {
       const ips = readNetworks().map((x) => x.ip)
-      if (!ips.length) ips.push(lanIp)
-      log(`证书不存在，自动生成（${ips.join(', ')}）…`)
+      if (!ips.includes(currentIp)) ips.push(currentIp)
+      log(`生成证书（${ips.join(', ')}）…`)
       const r = await runCertScript(ips, pfxPath, cfg.tlsPass)
-      if (r.code === 0) log('证书已生成')
-      else log(`自动生成证书失败：${r.output.slice(-300)}`)
+      if (r.code === 0) log('证书已生成（新指纹：手机需重新信任一次）')
+      else log(`生成证书失败：${r.output.slice(-300)}`)
     }
     try {
       tls = { pfx: readFileSync(pfxPath), passphrase: cfg.tlsPass }
@@ -417,10 +475,19 @@ export async function apply(ctx, config) {
     regenCert: async () => {
       const ips = readNetworks().map((x) => x.ip)
       if (!ips.length) return { ok: false, error: '还没有任何网络档案' }
+      // 2026-11-29 砚：和启动路径对齐——手动更新也补当前 IP，
+      // 否则刚签完就会被启动检测判「不含当前 IP」再签一遍（用户看到「更新两次」）。
+      const currentIp = currentLanIp()
+      if (currentIp && !ips.includes(currentIp)) ips.push(currentIp)
       const out = cfg.tlsPfx || join(pluginDir, 'certs', 'dev.pfx')
       const r = await runCertScript(ips, out, cfg.tlsPass)
       if (r.code !== 0) return { ok: false, error: 'cert-failed', detail: r.output.slice(-1200) }
-      return { ok: true, ips, note: `证书已更新（含 ${ips.length} 个 IP），重载插件后生效`, output: r.output.slice(-400) }
+      return {
+        ok: true,
+        ips,
+        note: `证书已更新（含 ${ips.length} 个 IP，当前 ${currentIp}），重载插件后生效；手机需重新信任一次`,
+        output: r.output.slice(-400),
+      }
     },
   }
 
@@ -754,5 +821,13 @@ export async function apply(ctx, config) {
     }
   }
 
-  log(`已就绪：http://${cfg.host}:${server.port}（v${PKG.version || '0.0.0'}，ICE=${cfg.iceServers.join(',')}）`)
+  // 2026-11-28：原来只打印 cfg.host（127.0.0.1），但通话服务实际监听 0.0.0.0。
+  // 本机 8790 又常被别的服务（qqbot 的「嘴」）占着，照那行去点会打到别人身上。
+  // 所以先报局域网地址——手机用的就是它。
+  const lanReadyIp = lanIp || currentLanIp() || ''
+  if (lanReadyIp) {
+    log(`已就绪：https://${lanReadyIp}:${server.port}（局域网，手机用这个）· 本机回环 ${cfg.host}:${server.port}（若被别的服务占着就忽略它；v${PKG.version || '0.0.0'}，ICE=${cfg.iceServers.join(',')}）`)
+  } else {
+    log(`已就绪：${cfg.host}:${server.port}（v${PKG.version || '0.0.0'}，ICE=${cfg.iceServers.join(',')}）`)
+  }
 }

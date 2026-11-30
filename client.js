@@ -92,7 +92,7 @@ window.__ModuleLoader__.load({
       ['tlsPfx', 'HTTPS 证书（PFX）', '留空 = 插件目录 certs/dev.pfx'],
       ['tlsPass', '证书口令', '默认 dsh-videocall'],
       ['avatarMatch', '皮套摄像头匹配关键字', 'obs'],
-      ['obsPath', 'OBS 可执行文件（仅记录）', 'D:\\OBS\\bin\\64bit\\obs64.exe'],
+      ['obsPath', 'OBS 可执行文件（仅记录）', ''],
       ['vtsPath', 'VTube Studio 可执行文件（仅记录）', '…\\VTube Studio.exe'],
     ]
 
@@ -325,7 +325,7 @@ window.__ModuleLoader__.load({
             { style: S.row },
             h('input', {
               style: Object.assign({}, S.input, { flex: '1 1 150px', width: 'auto' }),
-              placeholder: '网络名（如 宿舍）',
+              placeholder: '网络名（如 家里）',
               value: netName,
               onChange: function (ev) { setNetName(ev.target.value) },
             }),

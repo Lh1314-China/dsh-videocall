@@ -1,0 +1,60 @@
+{
+  "name": "dsh-videocall",
+  "version": "0.2.1",
+  "title": "视频通话",
+  "summary": "局域网浏览器视频通道：手机开一条链接就和助手视频，一边皮套（OBS 虚拟摄像头）一边真实摄像头；插件自起只绑本机的服务，不碰 DSH 主端口。",
+  "capabilities": [
+    "手机 ↔ 电脑双向视频 + 音频，信令走 SSE + POST，零额外依赖",
+    "皮套出镜：把 OBS 虚拟摄像头当成一路摄像头，设备名关键字可配",
+    "声音用 Web Audio 造音轨，不需要虚拟声卡",
+    "看：低档持续抽帧（默认 160×120 / 1 fps），需要时按需拉一帧高清",
+    "常驻房：链接重启复用，令牌默认 7 天；也能按 label 开临时房",
+    "网络档案：记住去过的网络，换网只加一条 IP 再更新证书",
+    "内嵌面板：左侧栏「视频通话」入口，整页挂 main 槽",
+    "公网三条路：Cloudflare Quick Tunnel / 自建 frp / 其它 TCP 隧道，填 publicBaseUrl 即可"
+  ],
+  "limits": [
+    "需要浏览器 + 摄像头；手机端要 HTTPS，所以走自签证书，第一次打开要手动接受「高级 → 继续前往」",
+    "证书绑的是 IP：换网络后 IP 变了要在面板更新证书并重载；用域名访问会报证书与域名不符",
+    "默认只绑回环 127.0.0.1:8790，不暴露到公网；端口被占会自动往后挪",
+    "只在 Windows 上完整可用：皮套出镜依赖 OBS 的 DirectShow 虚拟摄像头",
+    "同一校园网可能连不上：学校开了客户端隔离，设备之间禁止互访，软件层无解",
+    "对称 NAT 下 P2P 可能失败，需要 TURN；本版只留了配置位，没内置服务器",
+    "cloudflared 不随包（约 55 MB），要自己下载；国内网络到 Cloudflare 经常不通",
+    "令牌在 URL 里会进浏览器历史，常驻房默认 7 天有效期",
+    "管理端点只认本机：局域网里的别人和公网都改不了配置",
+    "装完必须重启 DSH，侧栏入口和 7 个 videocall_* 工具才会出现"
+  ],
+  "coworkers": [
+    { "plugin": "dsh-whale-gaze", "why": "两者都吃摄像头；gaze 常开看画面，videocall 通话时要独占摄像头，同机先关 gaze 再开通话，否则有一边拿不到画面" },
+    { "plugin": "dsh-whale-sight", "why": "通话抽帧只给 1 fps 的低清快照；要看对方录下来的整段视频，交给 sight 按帧读" },
+    { "plugin": "dsh-shiori-bridge", "why": "把 videocall_status 的「对端在线」转给另一个会话，它就知道你正在通话，不会在这时候派重活" }
+  ],
+  "engines": [
+    {
+      "name": "OBS Studio",
+      "why": "皮套出镜必需：VTube Studio 的窗口经 OBS 的虚拟摄像头变成一路摄像头。第一次用要以管理员身份运行一次 virtualcam-install.bat 注册驱动。",
+      "install": "# https://obsproject.com/download\n# 装完后（管理员）：\"C:\\Program Files\\obs-studio\\data\\obs-plugins\\win-dshow\\virtualcam-install.bat\""
+    },
+    {
+      "name": "VTube Studio",
+      "why": "皮套本体。videocall 不直接连它，只要它的窗口能被 OBS 采集到即可。不需要皮套时可以完全不装。",
+      "install": "# https://denchisoft.com/"
+    },
+    {
+      "name": "cloudflared",
+      "why": "只在用公网隧道时需要。单文件 exe，不随包发布；放到插件目录的 bin\\ 下，或在面板里填绝对路径。",
+      "install": "# https://github.com/cloudflare/cloudflared/releases"
+    }
+  ],
+  "next": "重启 DSH 后打开左侧栏「视频通话」面板，先点「复制链接」发给手机；连不上就跑一次 videocall_netcheck 看手机该开哪个地址。",
+  "tools": [
+    { "name": "videocall_room", "what": "返回常驻通话房链接；传 label 另开一间临时房" },
+    { "name": "videocall_status", "what": "端口、房间、对端是否在线、最近一帧的时间与尺寸" },
+    { "name": "videocall_look", "what": "把最新一帧存成 DSH 图片附件交给模型，没开抽帧就直说" },
+    { "name": "videocall_ping", "what": "往通话页推一条系统提示（≤120 字）" },
+    { "name": "videocall_stop", "what": "关掉通话服务并结束所有房间" },
+    { "name": "videocall_netcheck", "what": "列本机 IPv4、监听地址、是否 HTTPS、手机该开的地址、隧道状态" },
+    { "name": "videocall_tunnel", "what": "start / stop / status：公网隧道阀门" }
+  ]
+}
