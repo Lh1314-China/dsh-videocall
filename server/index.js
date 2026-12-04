@@ -247,7 +247,7 @@ export async function startCallServer({
           }
           if (req.method === 'POST' && pathname === '/api/panel/paths') {
             const body = await readJson(req)
-            return sendJson(res, 200, await panel.savePaths(body || {}))
+            return sendJson(res, 200, await panel.savePaths(body?.paths || body || {}, body?.confirm === true))
           }
         } catch (e) {
           return sendJson(res, 500, { error: 'panel-failed', detail: String(e?.message ?? e) })

@@ -1,18 +1,26 @@
 # Changelog
 
-## 0.2.1 — 2026-11-30
+## 0.2.2 — 2026-12-04
 
-打包与注册卫生修整，功能与 0.2.0 一致。
+安全修复（外部评审要求）。
 
-### 修复
+### 面板
 
-- 7 个 `videocall_*` 工具改为在 `ctx.effect` 里注册：插件重载/卸载时由宿主回收，不再重复注册。
-- `cordis.patch.yml` 里的 `tokenTtlSec` 从 `3600` 改回 `604800`：默认配置原本把令牌有效期压成 1 小时，手机存的书签链接会提前失效，也抵消了 0.2.0 的「7 天」。
+- `/__videocall/panel` 增加来源校验：回环地址 + 回环 Host +（有 Origin 时）同源 + `Sec-Fetch-Site: same-origin`；POST 额外要求自定义头 `x-videocall-panel: 1`
+- `savePaths` 的敏感项（`tunnelBin` / `tlsPfx` / `tlsPass` / `publicBaseUrl`）必须 `confirm: true` 才落盘，并写审计日志
+- 面板 body 上限 256 KB
 
-### 打包
+### 常驻房
 
-- 包内不含 `bin/cloudflared.exe`（约 55 MB）和 `certs/`：证书首次启动按当前 IP 自动生成，公网隧道需要自己准备 `cloudflared`。
-- README 与一键包说明重写，把局域网访问、证书信任、OBS 虚拟摄像头这三件事写清楚。
+- 常驻房打 `persistent` 标记，空房清理（30 分钟）不再删除它；重启恢复后链接稳定
+- `tokenTtlSec` 文档与默认值统一为 7 天（配置覆盖时以配置为准）
+
+### 其他
+
+- 启动时把 `publicBaseUrl` 传给 Host 白名单（自建 frp 不再 421）
+- `videocall_stop` 同时停隧道、清 Host 白名单；状态如实报 `running: false`；已停时 `videocall_room` 拒绝返回死链接
+- SSE 订阅未知房间/peer 时主动收掉连接，`videocall_stop` 不再被挂住
+- 升级提示：面板请求现在要求 `x-videocall-panel` 头，host 与 client 必须同版本升级
 
 ## 0.2.0 — 2026-11-20
 

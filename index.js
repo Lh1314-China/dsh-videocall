@@ -217,27 +217,18 @@ for (const spec of ['@deepseek-ai/dsh-tools']) {
   } catch { /* 没有就跳过 */ }
 }
 
-/**
- * 注册一个工具：defineTool 优先进，失败退裸 spec；两种都失败也不崩。
- * 注册动作包进 ctx.effect —— 插件重载/卸载时由宿主回收，不会重复注册。
- */
+/** 注册一个工具：defineTool 优先进，失败退裸 spec；两种都失败也不崩 */
 const registerTool = (ctx, spec) => {
-  const put = () => {
-    if (typeof defineTool === 'function') {
-      try {
-        return ctx.tools.register(defineTool(spec))
-      } catch (e) {
-        log(`defineTool 注册 ${spec.name} 失败：${e?.message ?? e}`)
-      }
-    }
-    return ctx.tools.register(spec)
-  }
   try {
-    if (typeof ctx.effect === 'function') {
-      ctx.effect(put, `dsh-videocall: ${spec.name}`)
+    if (typeof defineTool === 'function') {
+      ctx.tools.register(defineTool(spec))
       return true
     }
-    put()
+  } catch (e) {
+    log(`defineTool 注册 ${spec.name} 失败：${e?.message ?? e}`)
+  }
+  try {
+    ctx.tools.register(spec)
     return true
   } catch (e) {
     log(`注册工具 ${spec.name} 失败：${e?.message ?? e}`)
@@ -309,7 +300,7 @@ export async function apply(ctx, config) {
   const currentLanIp = () => lanIpOf()
 
   /** 跑一遍 make-cert.ps1（Windows）。返回 { code, output } */
-  // 2026-11-29 砚：两个坑都修在这里——
+  // 2026-11-29 评审：两个坑都修在这里——
   // ① powershell.exe 用绝对路径，不依赖 PATH（上次 PATH 被沙箱剥夺就卡在这一步）；
   // ② 加硬性 20s 截止：卡住的 powershell 会让 apply 永远挂着、服务起不来，且日志停在「生成证书…」像没报错。
   const POWERSHELL = join(
@@ -358,7 +349,7 @@ export async function apply(ctx, config) {
       try {
         const san = readFileSync(sanPath, 'utf8')
         const listed = san.split(/\s+/).filter(Boolean)
-        // 2026-11-29 砚：sidecar 可能带一行 notAfter=...（新证书才有），旧 sidecar 没这行就不查过期
+        // 2026-11-29 评审：sidecar 可能带一行 notAfter=...（新证书才有），旧 sidecar 没这行就不查过期
         const notAfterLine = listed.find((x) => x.startsWith('notAfter='))
         const sanIps = listed.filter((x) => !x.startsWith('notAfter='))
         const reasons = []
@@ -397,12 +388,14 @@ export async function apply(ctx, config) {
   const listenHost = cfg.lanMode ? '0.0.0.0' : cfg.host
 
   let server
+  /** 服务是否还活着（videocall_stop 之后面板要如实说「已停」） */
+  let serviceRunning = true
   /** 控制面板：状态查询 + 隧道阀门 + 路径保存（服务端只放行回环） */
   const panel = {
     state: () => ({
       ok: true,
       service: {
-        running: true,
+        running: serviceRunning,
         listen: `${listenHost}:${server.port}`,
         tls: server.tls,
         lanMode: cfg.lanMode,
@@ -443,18 +436,38 @@ export async function apply(ctx, config) {
       server.setAllowedHost('')
       return r
     },
-    savePaths: (p) => {
+    /**
+     * 保存面板路径。
+     * 2026-12-04 修：tunnelBin / tlsPfx / tlsPass / publicBaseUrl 是「可执行文件 + 凭据 + 对外地址」，
+     * 面板是本地网页，不该一句 POST 就换掉。要改这四个必须带 confirm:true。
+     */
+    savePaths: (p, confirm = false) => {
+      const sensitive = new Set(['tunnelBin', 'tlsPfx', 'tlsPass', 'publicBaseUrl'])
       const clean = {}
+      const skipped = []
       for (const k of ['tunnelBin', 'tlsPfx', 'tlsPass', 'avatarMatch', 'obsPath', 'vtsPath', 'publicBaseUrl']) {
-        if (typeof p?.[k] === 'string') clean[k] = p[k].slice(0, 400)
+        if (typeof p?.[k] !== 'string') continue
+        if (sensitive.has(k) && !confirm) { skipped.push(k); continue }
+        clean[k] = p[k].slice(0, 400)
       }
       try {
         mkdirSync(dataDir, { recursive: true })
-        writeFileSync(PANEL_FILE, JSON.stringify(clean, null, 2), 'utf8')
+        writeFileSync(PANEL_FILE, JSON.stringify({ ...readPanelPaths(), ...clean }, null, 2), 'utf8')
       } catch (e) {
         return { ok: false, error: 'write-failed', detail: String(e?.message ?? e) }
       }
-      return { ok: true, saved: clean, note: '已写入 panel.json，重载插件后生效' }
+      // 评审 2026-12-04：敏感项落盘要留一行痕 —— 谁（面板）改了什么、确认过没有。
+      try {
+        log(`面板保存路径：${Object.keys(clean).join(',') || '(空)'}${confirm ? '（含敏感项，已确认）' : ''}`)
+      } catch { /* 日志失败不影响保存 */ }
+      return {
+        ok: true,
+        saved: clean,
+        skipped: skipped.length ? skipped : undefined,
+        note: skipped.length
+          ? '已保存普通字段；' + skipped.join(' / ') + ' 属于敏感项，需要 confirm:true 才写入'
+          : '已写入 panel.json，重载插件后生效',
+      }
     },
     addNetwork: (p) => {
       const name = String(p?.name || '').trim().slice(0, 40)
@@ -475,7 +488,7 @@ export async function apply(ctx, config) {
     regenCert: async () => {
       const ips = readNetworks().map((x) => x.ip)
       if (!ips.length) return { ok: false, error: '还没有任何网络档案' }
-      // 2026-11-29 砚：和启动路径对齐——手动更新也补当前 IP，
+      // 2026-11-29 评审：和启动路径对齐——手动更新也补当前 IP，
       // 否则刚签完就会被启动检测判「不含当前 IP」再签一遍（用户看到「更新两次」）。
       const currentIp = currentLanIp()
       if (currentIp && !ips.includes(currentIp)) ips.push(currentIp)
@@ -505,6 +518,9 @@ export async function apply(ctx, config) {
       oneShotToken: cfg.oneShotToken,
       allowedOrigins: cfg.allowedOrigins,
       rateLimitPerMin: cfg.rateLimitPerMin,
+      // 2026-12-04 修：自建隧道/frp 的域名要在启动时就进 Host 白名单，
+      // 否则所有请求都会被 hostOk 判 421（原来只有 Cloudflare activate 时才动态写入）。
+      publicBaseUrl: cfg.publicBaseUrl || '',
       publicConfig: {
         avatarMatch: cfg.avatarMatch,
         avatarWidth: cfg.avatarWidth,
@@ -552,7 +568,7 @@ export async function apply(ctx, config) {
     }
   } catch { /* 没有存档就新建 */ }
   if (!persistentRoom) {
-    const r = server.createRoom({ label: '常驻' })
+    const r = server.createRoom({ label: '常驻', persistent: true })
     persistentRoom = { roomId: r.id, token: r.token, label: r.label, createdAt: r.createdAt }
     try {
       mkdirSync(dataDir, { recursive: true })
@@ -588,6 +604,9 @@ export async function apply(ctx, config) {
     },
     output: textOutput,
     async execute(args) {
+      if (!serviceRunning) {
+        return safe({ ok: false, error: '通话服务已停（videocall_stop）。要再开需重载插件；不要把这个链接再发人。' })
+      }
       const wanted = String(args?.label || '').trim()
       // 不传 label 就返回常驻房：同一个链接一直可用，不用每次重开
       const room = wanted
@@ -619,7 +638,7 @@ export async function apply(ctx, config) {
     async execute() {
       const frames = [...latest.entries()].map(([roomId, f]) => ({ roomId, at: f.at, width: f.width, height: f.height, bytes: f.data.length, ageSec: Math.round((Date.now() - f.at) / 1000) }))
       return safe({
-        running: true,
+        running: serviceRunning,
         url: currentBaseUrl(),
         listen: `${listenHost}:${server.port}`,
         tls: server.tls,
@@ -701,9 +720,12 @@ export async function apply(ctx, config) {
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: textOutput,
     async execute() {
+      serviceRunning = false
+      try { tunnel.stop() } catch { /* 隧道本来就没开 */ }
+      try { server.setAllowedHost('') } catch { /* 服务已经关了 */ }
       await server.close()
       latest.clear()
-      return safe({ stopped: true })
+      return safe({ stopped: true, note: '通话服务和隧道都已停；要再开需重载插件' })
     },
   })
 
@@ -774,6 +796,42 @@ export async function apply(ctx, config) {
   })
 
   // ── 面板 API：挂在 DSH 自己的 webServer 上（同源，不碰外部端口）──
+  // 2026-12-04 修：原来只判了「有没有 handler」，没判来源。
+  // 面板能写 tunnelBin 再 activate，等于「本机任意进程 → 拉起任意可执行文件」。
+  // 现在要求：回环来源 + 回环 Host + （有 Origin 时）同源 + POST 必须带自定义头。
+  const isLoopbackAddr = (req) => {
+    const a = String(req?.socket?.remoteAddress ?? '')
+    return a === '::1' || a === '127.0.0.1' || a.startsWith('127.') || a === '::ffff:127.0.0.1'
+  }
+  const isLoopbackHost = (rawHost) => {
+    const raw = String(rawHost ?? '').trim().toLowerCase()
+    if (!raw) return false
+    let bare = raw
+    const v6 = raw.match(/^\[([^\]]+)\](?::\d+)?$/)
+    if (v6) bare = v6[1]
+    else bare = raw.replace(/:\d+$/, '')
+    return bare === 'localhost' || bare === 'localhost.' || bare === '::1' || bare === '0:0:0:0:0:0:0:1' || bare.startsWith('127.')
+  }
+  const panelTrusted = (req) => {
+    if (!isLoopbackAddr(req)) return false
+    const site = req?.headers?.['sec-fetch-site']
+    if (site !== undefined && site !== 'same-origin') return false
+    const host = String(req?.headers?.host ?? '').trim()
+    if (!host || !isLoopbackHost(host)) return false
+    const origin = req?.headers?.origin
+    if (!origin) return true
+    // 与 key-vault 对齐：Origin: null（sandbox iframe / data: 页面）显式拒绝。
+    if (String(origin).trim().toLowerCase() === 'null') return false
+    try {
+      const u = new URL(origin)
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+      if (u.host.toLowerCase() !== host.toLowerCase()) return false
+      return isLoopbackHost(u.hostname)
+    } catch {
+      return false
+    }
+  }
+
   const mountPanelRoute = (web) => web.register({
     kind: 'exact',
     path: '/__videocall/panel',
@@ -782,16 +840,28 @@ export async function apply(ctx, config) {
         res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         res.end(JSON.stringify(data))
       }
+      if (!panelTrusted(req)) return send({ ok: false, error: '面板只接受本机同源调用' }, 403)
       if (req.method === 'GET') return send(panel.state())
       if (req.method === 'POST') {
+        // 自定义头：浏览器跨站请求设不了它（要过 preflight），配合 Origin 校验做纵深。
+        if (String(req.headers['x-videocall-panel'] ?? '') !== '1') {
+          return send({ ok: false, error: '缺少 x-videocall-panel 头' }, 403)
+        }
         let raw = ''
-        try { for await (const c of req) raw += c } catch { /* 读不到当空 body */ }
+        let over = false
+        try {
+          for await (const c of req) {
+            raw += c
+            if (raw.length > 256 * 1024) { over = true; break }
+          }
+        } catch { /* 读不到当空 body */ }
+        if (over) return send({ ok: false, error: 'body too large' }, 413)
         let body = {}
         try { body = JSON.parse(raw || '{}') } catch { /* 同上 */ }
         const action = String(body?.action ?? '')
         if (action === 'activate') return send(await panel.activate())
         if (action === 'deactivate') return send(panel.deactivate())
-        if (action === 'savePaths') return send(panel.savePaths(body.paths || {}))
+        if (action === 'savePaths') return send(panel.savePaths(body.paths || {}, body.confirm === true))
         if (action === 'addNetwork') return send(panel.addNetwork(body))
         if (action === 'removeNetwork') return send(panel.removeNetwork(body))
         if (action === 'regenCert') return send(await panel.regenCert())

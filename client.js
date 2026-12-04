@@ -26,7 +26,8 @@ window.__ModuleLoader__.load({
     async function postPanel(body) {
       const res = await fetch(API, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        // x-videocall-panel：跨站请求设不了自定义头（要过 preflight），配合 Origin 校验做纵深。
+        headers: { 'content-type': 'application/json', 'x-videocall-panel': '1' },
         body: JSON.stringify(body),
       })
       const j = await res.json().catch(() => ({}))
@@ -92,7 +93,7 @@ window.__ModuleLoader__.load({
       ['tlsPfx', 'HTTPS 证书（PFX）', '留空 = 插件目录 certs/dev.pfx'],
       ['tlsPass', '证书口令', '默认 dsh-videocall'],
       ['avatarMatch', '皮套摄像头匹配关键字', 'obs'],
-      ['obsPath', 'OBS 可执行文件（仅记录）', ''],
+      ['obsPath', 'OBS 可执行文件（仅记录）', 'D:\\OBS\\bin\\64bit\\obs64.exe'],
       ['vtsPath', 'VTube Studio 可执行文件（仅记录）', '…\\VTube Studio.exe'],
     ]
 
@@ -144,7 +145,9 @@ window.__ModuleLoader__.load({
         setBusy('savePaths')
         setMsg('')
         try {
-          const j = await postPanel({ action: 'savePaths', paths })
+          // 用户点「保存路径」本身就是一次人确认：confirm:true 让敏感字段（tunnelBin/tlsPass）也落盘。
+          // 同源 + x-videocall-panel 头 + 本机回环已在服务端校验。
+          const j = await postPanel({ action: 'savePaths', paths, confirm: true })
           setMsg(j.note || '已保存')
           setDirty(false)
           await load()

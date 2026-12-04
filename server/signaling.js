@@ -24,7 +24,7 @@ export function tokenEquals(a, b) {
 }
 
 export class SignalHub {
-  constructor({ tokenTtlSec = 3600, oneShotToken = false, log = () => {}, heartbeatMs = 15000 } = {}) {
+  constructor({ tokenTtlSec = 3600, oneShotToken = false, log = () => {}, heartbeatMs = 15000, sweepMs = 60_000 } = {}) {
     this.tokenTtlSec = Math.max(60, Number(tokenTtlSec) || 3600)
     this.oneShotToken = oneShotToken === true
     this.log = log
@@ -33,16 +33,18 @@ export class SignalHub {
 
     this.heartbeat = setInterval(() => this.#tick(), this.heartbeatMs)
     if (typeof this.heartbeat.unref === 'function') this.heartbeat.unref()
-    this.sweep = setInterval(() => this.#sweep(), 60_000)
+    // sweepMs 可配只为测试能造出「超过 30 分钟」的失败条件，生产默认 60 秒。
+    this.sweep = setInterval(() => this.#sweep(), Math.max(50, Number(sweepMs) || 60_000))
     if (typeof this.sweep.unref === 'function') this.sweep.unref()
   }
 
-  /** 开房：只给「助手侧」用（插件工具调用），令牌一次性 */
-  createRoom({ label = '' } = {}) {
+  /** 开房：只给「助手侧」用（插件工具调用），令牌一次性。
+   *  persistent=true 的房间（常驻房）不参与空房清理 —— 它是「存书签」的承诺。 */
+  createRoom({ label = '', persistent = false } = {}) {
     const id = randomUUID()
     const token = randomBytes(16).toString('base64url')
     const createdAt = Date.now()
-    const room = { id, token, label: String(label ?? '').slice(0, 64), createdAt, peers: new Map() }
+    const room = { id, token, label: String(label ?? '').slice(0, 64), createdAt, peers: new Map(), persistent: persistent === true }
     this.rooms.set(id, room)
     this.log(`开房 ${id.slice(0, 8)}（${room.label || '未命名'}）`)
     return { id, token, createdAt, label: room.label }
@@ -55,13 +57,17 @@ export class SignalHub {
   restoreRoom({ id, token, label = '', createdAt = 0 } = {}) {
     if (!id || !token) return null
     const existing = this.rooms.get(id)
-    if (existing) return { id, token: existing.token, createdAt: existing.createdAt, label: existing.label }
+    if (existing) {
+      existing.persistent = true // 恢复的房一律是常驻房
+      return { id, token: existing.token, createdAt: existing.createdAt, label: existing.label }
+    }
     const room = {
       id,
       token,
       label: String(label ?? '').slice(0, 64),
       createdAt: Number(createdAt) || Date.now(),
       peers: new Map(),
+      persistent: true,
     }
     this.rooms.set(id, room)
     this.log(`恢复常驻房 ${id.slice(0, 8)}（${room.label || '未命名'}）`)
@@ -104,12 +110,15 @@ export class SignalHub {
     return { ok: true, peerId, initiator, peers: [...room.peers.keys()] }
   }
 
-  /** 挂上 SSE。同一 peerId 重复订阅时，旧连接被顶掉。 */
+  /** 挂上 SSE。同一 peerId 重复订阅时，旧连接被顶掉。
+   *  2026-12-04 修：未知房间/未知 peer 时不能只返回空函数 —— 调用方已经把 200 和
+   *  ': open' 写出去了，这条连接不会被 hub 记账，close() 也不会 end 它，
+   *  videocall_stop 的 server.close() 会一直等它。这里直接收掉。 */
   subscribe(roomId, peerId, res) {
     const room = this.get(roomId)
-    if (!room) return () => {}
+    if (!room) { try { res.end() } catch { /* 已断 */ } return () => {} }
     const peer = room.peers.get(peerId)
-    if (!peer) return () => {}
+    if (!peer) { try { res.end() } catch { /* 已断 */ } return () => {} }
     if (peer.res && peer.res !== res) { try { peer.res.end() } catch { /* 旧连接已断 */ } }
     peer.res = res
 
@@ -179,10 +188,13 @@ export class SignalHub {
     }
   }
 
-  /** 清理：空房超过 30 分钟、或令牌过期且无人，就删 */
+  /** 清理：空房超过 30 分钟、或令牌过期且无人，就删。
+   *  常驻房（persistent）永不清理：它的 createdAt 是第一次建的日期，重启恢复后也保持原值；
+   *  如果按「空房 30 分钟」清，重启后一分钟内没人连就会把存书签的链接删掉。 */
   #sweep() {
     const now = Date.now()
     for (const [id, room] of this.rooms) {
+      if (room.persistent) continue
       const online = [...room.peers.values()].some((p) => p.res)
       if (online) continue
       const last = Math.max(room.createdAt, ...[...room.peers.values()].map((p) => p.joinedAt || 0))
